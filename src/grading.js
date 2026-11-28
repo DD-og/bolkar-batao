@@ -123,7 +123,9 @@ function isOffTopic(answerText, question) {
   const g = gradeAnswer(question, answerText);
   if (g.hits.length) return false;
   const qWords = new Set(T.tokens(question.text + ' ' + (question.modelAnswer || '')).filter((w) => w.length > 3 && !STOPWORDS.has(w)));
-  return !T.tokens(answerText).some((w) => qWords.has(w));
+  // Transliterate first: the Hindi speech engine writes English words in Devanagari.
+  const words = T.tokens(T.transliterate(answerText));
+  return !words.some((w) => qWords.has(w) || [...qWords].some((q) => T.wordsMatch(w, q)));
 }
 
 const SCORE = { correct: 1, partial: 0.5, wrong: 0, no_answer: 0, explained: 1 };

@@ -137,3 +137,11 @@ test('levels: Clear needs 80% and a rejected misconception', () => {
   assert.equal(G.levelFor([r('correct'), r('correct')], false), 'Partial');
   assert.equal(G.levelFor([r('partial'), r('wrong')], true), 'Not yet');
 });
+
+test('an on-topic answer the Hindi speech engine wrote in Devanagari is not off-topic', async () => {
+  const q1 = asg.questions.find((q) => q.id === 'q1');
+  assert.equal(G.isOffTopic('क्लोरोप्लास्ट मे ग्रीन कलर होता है', q1), false);
+  assert.equal(G.isOffTopic('kal cricket match bahut accha tha yaar', q1), true);
+  const { out } = await run('stu_aarav', [{ text: 'हाँ रेडी' }, { text: 'क्लोरोप्लास्ट मे ग्रीन कलर होता है' }]);
+  assert.match(out[out.length - 1].say, /hint|संकेत/i);
+});
