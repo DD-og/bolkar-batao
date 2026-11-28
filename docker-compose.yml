@@ -1,0 +1,24 @@
+# Start with:  docker compose up --build
+# Then open:   http://localhost:3000
+# No .env file and no API keys are needed. Optional keys are read from the
+# shell or a .env file if present (see .env.example).
+services:
+  app:
+    build: .
+    image: bolkar-batao:latest
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: "3000"
+      DATA_DIR: /app/data
+      DEMO_DATA: ${DEMO_DATA:-1}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+    volumes:
+      - bolkar-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  bolkar-data:

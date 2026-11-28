@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bolkar Batao – voice viva for homework</title>
+  <meta name="description" content="A 3-minute spoken check that shows whether a student really understood their homework. Hindi, English and Hinglish.">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/">
+      <img src="/favicon.svg" alt="" width="28" height="28">
+      <span>Bolkar Batao</span>
+    </a>
+    <nav>
+      <a href="#/teacher" data-nav="teacher">Teacher</a>
+      <a href="#/viva" data-nav="viva">Start viva</a>
+    </nav>
+  </header>
+  <div id="ai-banner" class="banner" hidden></div>
+  <main id="app" aria-live="polite"></main>
+  <div id="modal" class="modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true">
+      <button class="modal-close" aria-label="Close">×</button>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+  <div id="toast" class="toast" hidden></div>
+  <script src="/voice.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
