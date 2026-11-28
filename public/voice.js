@@ -2,60 +2,308 @@
  * Speech-to-text: Web Speech API (Chrome / Edge / Android). Text-to-speech:
  * speechSynthesis. Both are built into the browser and need no API key.
  * Audio never leaves the browser through our server; only text is sent.
+ *
+ * The helpers at the top (voice scoring, sentence splitting) do not touch the
+ * browser, so the Node tests load this same file through module.exports.
  */
 (function () {
   'use strict';
 
+  // ---------- voice ranking ----------
+  // Registers from the viva engine: 'en' = English, 'hi' = Hindi, 'mix' = Hinglish.
+  // Hindi and Hinglish sound best on a hi-IN voice, English on an en-IN voice.
+  const groupFor = (lang) => (lang === 'en' ? 'en' : 'hi');
+
+  // Voices that sound natural for Indian classrooms.
+  const KNOWN_GOOD = [
+    'microsoft swara online (natural)', 'microsoft madhur online (natural)',
+    'microsoft neerja online (natural)', 'microsoft prabhat online (natural)',
+    'google हिन्दी', 'google english india'
+  ];
+  const QUALITY_BONUS = [
+    [/natural/i, 60], [/neural/i, 60], [/premium/i, 45], [/enhanced/i, 45],
+    [/google/i, 40], [/siri/i, 40], [/online/i, 25]
+  ];
+  // Older robotic-sounding voices: still used, but only when nothing better exists.
+  const ROBOTIC = /lekha|rishi|espeak|compact/i;
+  // Old macOS voices (MacinTalk, Eloquence) sound just as robotic.
+  const OLD_MAC = ['agnes', 'bruce', 'eddy', 'flo', 'fred', 'grandma', 'grandpa', 'junior', 'kathy',
+    'princess', 'ralph', 'reed', 'rocko', 'sandy', 'shelley', 'vicki', 'victoria'];
+  // macOS novelty voices sing, bubble or whisper: never offered.
+  const NOVELTY = ['albert', 'bad news', 'bahh', 'bells', 'boing', 'bubbles', 'cellos', 'deranged',
+    'good news', 'hysterical', 'jester', 'organ', 'pipe organ', 'superstar', 'trinoids', 'whisper',
+    'wobble', 'zarvox'];
+
+  const normLang = (l) => String(l || '').replace(/_/g, '-').toLowerCase();
+  // "Eddy (English (United Kingdom))" -> "eddy"
+  const baseName = (n) => String(n || '').replace(/\s*\(.*$/, '').trim().toLowerCase();
+
+  // How well a voice's language fits the register. The gap between the right
+  // language (~300) and the other one (~0) is bigger than all name bonuses
+  // together, so a robotic Hindi voice still beats a natural English one for
+  // Hindi text; quality decides only within a language. Below -100 = unusable.
+  function langFit(voiceLang, group) {
+    const l = normLang(voiceLang);
+    if (group === 'hi') {
+      if (l === 'hi-in') return 300;
+      if (l.startsWith('hi')) return 270;
+      if (l === 'en-in') return 30; // Indian English can still read romanised Hinglish
+      if (l.startsWith('en')) return 0;
+      return -500;
+    }
+    if (l === 'en-in') return 300;
+    if (l === 'en-gb') return 245;
+    if (l.startsWith('en')) return 235;
+    if (l.startsWith('hi')) return 20; // hi-IN voices read English with an Indian accent
+    return -500;
+  }
+
+  function scoreVoice(v, lang) {
+    if (!v) return -Infinity;
+    const name = String(v.name || '');
+    let s = langFit(v.lang, groupFor(lang));
+    for (const [re, pts] of QUALITY_BONUS) if (re.test(name)) s += pts;
+    if (KNOWN_GOOD.includes(name.trim().toLowerCase())) s += 80;
+    const base = baseName(name);
+    if (ROBOTIC.test(name) || OLD_MAC.includes(base)) s -= 80;
+    if (NOVELTY.includes(base)) s -= 1000;
+    if (v.localService === false) s += 5; // cloud voices are usually the natural ones
+    if (v.default) s += 3;
+    return s;
+  }
+
+  // Every voice with its score, best first. Ties break by name so the order is stable.
+  function rankVoices(voices, lang) {
+    return Array.from(voices || [])
+      .map((voice) => ({ voice, score: scoreVoice(voice, lang) }))
+      .sort((a, b) => b.score - a.score || String(a.voice.name).localeCompare(String(b.voice.name)));
+  }
+
+  // ---------- text preparation ----------
+  const SENTENCE_END = '.?!।';
+  // Chrome stops an utterance after about 15 s; 160 characters stays well under that.
+  const MAX_CHUNK = 160;
+
+  // Drop quote marks (some voices read them out); keep apostrophes inside words.
+  function cleanForSpeech(text) {
+    return String(text == null ? '' : text)
+      .replace(/["“”„«»]/g, '')
+      .replace(/(^|[\s(\[])['‘’`]+/g, '$1')
+      .replace(/['‘’`]+(?=$|[\s.,;:!?।)\]])/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  // Split after . ? ! । when a space or the end follows, so "3.5" stays whole.
+  // A plain loop rather than a lookbehind regex, which older Safari cannot parse.
+  function splitSentences(text) {
+    const t = cleanForSpeech(text);
+    const out = [];
+    let start = 0;
+    for (let i = 0; i < t.length; i++) {
+      if (!SENTENCE_END.includes(t[i])) continue;
+      let j = i + 1;
+      while (j < t.length && SENTENCE_END.includes(t[j])) j++; // "?!" or "..."
+      if (j === t.length || t[j] === ' ' || t[i] === '।') {
+        const s = t.slice(start, j).trim();
+        if (s) out.push(s);
+        start = j;
+      }
+      i = j - 1;
+    }
+    const rest = t.slice(start).trim();
+    if (rest) out.push(rest);
+    return out;
+  }
+
+  // Break a long sentence at commas, semicolons or dashes, then at spaces,
+  // into pieces no longer than max (a single huge word is left whole).
+  function chunkSentence(sentence, max = MAX_CHUNK) {
+    if (sentence.length <= max) return [sentence];
+    const parts = sentence.split(/([,;:]\s+|\s+[—–-]\s+)/);
+    const pieces = [];
+    for (let i = 0; i < parts.length; i += 2) pieces.push((parts[i] + (parts[i + 1] || '')).trim());
+    const out = [];
+    let cur = '';
+    const add = (p) => {
+      if (!p) return;
+      if (!cur) cur = p;
+      else if (cur.length + 1 + p.length <= max) cur += ' ' + p;
+      else { out.push(cur); cur = p; }
+    };
+    for (const p of pieces) {
+      if (p.length <= max) add(p);
+      else p.split(' ').forEach(add);
+    }
+    if (cur) out.push(cur);
+    return out;
+  }
+
+  // [{text, pause}]: what to say and how long to wait after it, in ms.
+  // About 180 ms between sentences, a short breath inside a long one.
+  function speechPlan(text, pauseMs = 180) {
+    const plan = [];
+    for (const s of splitSentences(text)) {
+      const pieces = chunkSentence(s);
+      pieces.forEach((p, k) => plan.push({ text: p, pause: k === pieces.length - 1 ? pauseMs : 60 }));
+    }
+    if (plan.length) plan[plan.length - 1].pause = 0;
+    return plan;
+  }
+
+  const Core = { groupFor, scoreVoice, rankVoices, cleanForSpeech, splitSentences, chunkSentence, speechPlan, MAX_CHUNK };
+  if (typeof module !== 'undefined' && module.exports) module.exports = Core;
+  if (typeof window === 'undefined') return; // Node tests: helpers only
+
   const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
   const SILENCE_MS = 10000;
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const PREF_KEY = 'bb_voice_'; // + 'hi' or 'en'
 
   const Voice = {
     canListen: !!Rec,
-    canSpeak: 'speechSynthesis' in window,
+    canSpeak: 'speechSynthesis' in window && typeof window.SpeechSynthesisUtterance === 'function',
     muted: false,
+    groupFor,
+    core: Core,
+    lastVoiceName: '',
     _rec: null,
     _voices: [],
+    _voiceSig: '',
+    _listeners: [],
+    _ready: Promise.resolve(),
+    _gen: 0,          // bumped on every speak / stop, so an old sentence loop knows to quit
+    _utter: null,
+    _endChunk: null,
 
     init() {
       if (!this.canSpeak) return;
-      const load = () => { this._voices = window.speechSynthesis.getVoices(); };
-      load();
-      window.speechSynthesis.onvoiceschanged = load;
-    },
-
-    // Pick an Indian voice for the register: en-IN for English, hi-IN for Hindi / Hinglish.
-    pickVoice(lang) {
-      const want = lang === 'en' ? ['en-IN', 'en-GB', 'en'] : ['hi-IN', 'en-IN', 'hi'];
-      for (const w of want) {
-        const v = this._voices.find((x) => x.lang && x.lang.toLowerCase().startsWith(w.toLowerCase()));
-        if (v) return v;
+      const synth = window.speechSynthesis;
+      // Chrome returns [] on the first call and fills the list later (voiceschanged);
+      // some builds never fire that event, so also poll for a few seconds.
+      const load = () => {
+        let list = [];
+        try { list = synth.getVoices() || []; } catch (e) { /* ignore */ }
+        const sig = Array.from(list).map((v) => v.voiceURI + '|' + v.lang).join(',');
+        if (list.length && sig !== this._voiceSig) {
+          this._voiceSig = sig;
+          this._voices = Array.from(list);
+          this._listeners.slice().forEach((fn) => { try { fn(); } catch (e) { /* ignore */ } });
+        }
+        return list.length > 0;
+      };
+      if (synth.addEventListener) synth.addEventListener('voiceschanged', load);
+      else synth.onvoiceschanged = load;
+      if (!load()) {
+        let tries = 0;
+        const poll = setInterval(() => { if (load() || ++tries >= 20) clearInterval(poll); }, 250);
       }
-      return null;
-    },
-
-    speak(text, lang) {
-      return new Promise((resolve) => {
-        const fallbackMs = Math.min(9000, 900 + text.length * 45);
-        if (!this.canSpeak || this.muted) return setTimeout(resolve, this.muted ? 300 : fallbackMs);
-        try {
-          window.speechSynthesis.cancel();
-          const u = new SpeechSynthesisUtterance(text);
-          const v = this.pickVoice(lang);
-          if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = lang === 'en' ? 'en-IN' : 'hi-IN'; }
-          u.rate = 0.95;
-          u.pitch = 1.05;
-          let done = false;
-          const finish = () => { if (!done) { done = true; resolve(); } };
-          u.onend = finish;
-          u.onerror = finish;
-          // Some Chrome builds never fire onend for long text: safety timer.
-          setTimeout(finish, fallbackMs + 4000);
-          window.speechSynthesis.speak(u);
-        } catch (e) { setTimeout(resolve, fallbackMs); }
+      this._ready = new Promise((resolve) => {
+        if (this._voices.length) return resolve();
+        const off = this.onVoices(() => { off(); resolve(); });
+        setTimeout(() => { off(); resolve(); }, 1500); // speak with the default voice rather than wait forever
       });
     },
 
-    stopSpeaking() { if (this.canSpeak) window.speechSynthesis.cancel(); },
+    // Call fn whenever the voice list changes. Returns an unsubscribe function.
+    onVoices(fn) {
+      this._listeners.push(fn);
+      return () => { this._listeners = this._listeners.filter((f) => f !== fn); };
+    },
+
+    getPreferred(group) {
+      try { return localStorage.getItem(PREF_KEY + group) || ''; } catch (e) { return ''; }
+    },
+    setPreferred(group, voiceURI) {
+      try {
+        if (voiceURI) localStorage.setItem(PREF_KEY + group, voiceURI);
+        else localStorage.removeItem(PREF_KEY + group);
+      } catch (e) { /* storage blocked: the choice lasts for this page only */ }
+    },
+
+    // Voices for the picker, best first: Hindi and English voices only (a Mac
+    // lists over 100 in other languages), without the novelty voices.
+    listVoices(lang) {
+      return rankVoices(this._voices, lang).filter(({ score }) => score > -100);
+    },
+
+    // The teacher's saved choice for this register if that voice still exists,
+    // else the best-scoring voice. null = let the browser choose from u.lang.
+    pickVoice(lang) {
+      const pref = this.getPreferred(groupFor(lang));
+      if (pref) {
+        const v = this._voices.find((x) => x.voiceURI === pref || x.name === pref);
+        if (v) return v;
+      }
+      const best = rankVoices(this._voices, lang)[0];
+      return best && best.score > -100 ? best.voice : null;
+    },
+
+    // Speak sentence by sentence with short pauses. Resolves when finished, when
+    // stopped, or on safety timers if the browser never fires onend.
+    async speak(text, lang) {
+      const gen = ++this._gen;
+      const fallbackMs = Math.min(9000, 900 + String(text || '').length * 45);
+      if (!this.canSpeak || this.muted) return wait(this.muted ? 300 : fallbackMs);
+      try {
+        const synth = window.speechSynthesis;
+        const wasBusy = synth.speaking || synth.pending;
+        this._stopCurrent();
+        if (wasBusy) await wait(60); // Chrome can drop an utterance queued right after cancel()
+        await this._ready;
+        if (gen !== this._gen) return;
+        const voice = this.pickVoice(lang);
+        this.lastVoiceName = voice ? voice.name : '';
+        const en = groupFor(lang) === 'en';
+        const rate = en ? 1.0 : 0.95;
+        for (const step of speechPlan(text)) {
+          if (gen !== this._gen || this.muted) return;
+          await this._sayOne(step.text, voice, en ? 'en-IN' : 'hi-IN', rate);
+          if (step.pause && gen === this._gen) await wait(step.pause);
+        }
+      } catch (e) {
+        if (gen === this._gen) await wait(fallbackMs);
+      }
+    },
+
+    _sayOne(chunk, voice, fallbackLang, rate) {
+      return new Promise((resolve) => {
+        const synth = window.speechSynthesis;
+        const u = new SpeechSynthesisUtterance(chunk);
+        if (voice) { u.voice = voice; u.lang = voice.lang; } else { u.lang = fallbackLang; }
+        u.rate = rate;
+        u.pitch = 1.0;
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(safety);
+          if (this._utter === u) { this._utter = null; this._endChunk = null; }
+          resolve();
+        };
+        u.onend = finish;
+        u.onerror = finish;
+        // Some Chrome builds never fire onend: safety timer, sized for this chunk.
+        const safety = setTimeout(finish, (2000 + chunk.length * 80) / rate);
+        this._utter = u; // keep a reference: Chrome can garbage-collect it and skip onend
+        this._endChunk = finish;
+        if (synth.paused) synth.resume();
+        synth.speak(u);
+      });
+    },
+
+    _stopCurrent() {
+      const end = this._endChunk;
+      this._utter = null;
+      this._endChunk = null;
+      try { window.speechSynthesis.cancel(); } catch (e) { /* ignore */ }
+      if (end) end();
+    },
+
+    stopSpeaking() {
+      this._gen++;
+      if (this.canSpeak) this._stopCurrent();
+    },
 
     // Listen once. Resolves with {text, confidence, latencyMs} or {event:'silence'}
     // or {event:'error', error}. Handles Chrome ending early on short pauses by

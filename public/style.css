@@ -156,3 +156,5 @@ tr.clickable:hover { background: var(--soft); }
   .heat { grid-template-columns: 110px 1fr 40px; }
   .topbar nav a { margin-left: .7rem; }
 }
+.voice-pick { width: auto; max-width: 260px; font-size: .85rem; padding: .35rem .5rem; }
+.voice-name { text-align: center; margin-top: .4rem; font-size: .78rem; }

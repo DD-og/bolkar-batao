@@ -471,8 +471,10 @@
           <button class="btn ghost small" id="ptt-toggle">Push-to-talk: off</button>
           <button class="btn ghost small" id="type-toggle">Type instead</button>
           <button class="btn ghost small" id="mute">Voice: on</button>
+          <select id="voice-pick" class="voice-pick" title="Which voice Bolkar Batao speaks with" hidden></select>
           <button class="btn danger small" id="end">End viva</button>
         </div>
+        <div class="voice-name muted small" id="voice-name"></div>
         <div class="card transcript" id="transcript"></div>
       </div>`;
 
@@ -494,9 +496,35 @@
       el('transcript').scrollTop = 1e6;
     };
 
-    s.stop = () => { s.stopped = true; clearInterval(s.timerId); Voice.cancel(); Voice.stopSpeaking(); };
+    // Voice picker: lists the voices for the current register (Hindi / Hinglish
+    // or English), best first. The choice is saved per register in localStorage.
+    let voiceLang = ['en', 'hi', 'mix'].includes(student.lang) ? student.lang : 'mix';
+    const renderVoices = () => {
+      const sel = el('voice-pick');
+      if (!sel || !Voice.canSpeak) return;
+      const group = Voice.groupFor(voiceLang);
+      const list = Voice.listVoices(voiceLang);
+      const pref = Voice.getPreferred(group);
+      const label = group === 'en' ? 'English' : 'Hindi / Hinglish';
+      sel.innerHTML = `<option value="">Voice: auto${list[0] ? ' (' + esc(list[0].voice.name) + ')' : ''}</option>` +
+        list.map(({ voice }) => `<option value="${esc(voice.voiceURI)}">${esc(voice.name)} · ${esc(voice.lang)}</option>`).join('');
+      sel.value = list.some(({ voice }) => voice.voiceURI === pref) ? pref : '';
+      sel.title = `Voice for ${label}`;
+      sel.hidden = list.length === 0;
+      const cur = Voice.pickVoice(voiceLang);
+      el('voice-name').textContent = cur ? `${label} voice: ${cur.name}` : 'Voice: browser default';
+    };
+    const offVoices = Voice.onVoices(() => { if (el('voice-pick')) renderVoices(); else offVoices(); });
+    renderVoices();
+    el('voice-pick').onchange = (e) => { Voice.setPreferred(Voice.groupFor(voiceLang), e.target.value); renderVoices(); };
+
+    s.stop = () => { s.stopped = true; clearInterval(s.timerId); offVoices(); Voice.cancel(); Voice.stopSpeaking(); };
     el('end').onclick = () => { if (confirm('End this viva now? The report will use what was said so far.')) send({ event: 'timeout' }); };
-    el('mute').onclick = () => { Voice.muted = !Voice.muted; el('mute').textContent = 'Voice: ' + (Voice.muted ? 'off (captions only)' : 'on'); };
+    el('mute').onclick = () => {
+      Voice.muted = !Voice.muted;
+      if (Voice.muted) Voice.stopSpeaking(); // finish the current line silently; captions stay
+      el('mute').textContent = 'Voice: ' + (Voice.muted ? 'off (captions only)' : 'on');
+    };
     el('type-toggle').onclick = () => { s.typing = !s.typing; el('typebox').hidden = !s.typing; if (s.typing) { Voice.cancel(); el('typed').focus(); } };
     el('ptt-toggle').onclick = () => { s.pushToTalk = !s.pushToTalk; el('ptt-toggle').textContent = 'Push-to-talk: ' + (s.pushToTalk ? 'on' : 'off'); };
     el('typebox').onsubmit = (e) => {
@@ -568,6 +596,7 @@
       addTurn('ai', out.say);
       if (out.pushToTalk) { s.pushToTalk = true; el('ptt-toggle').textContent = 'Push-to-talk: on'; }
       if (out.showTyping) { s.typing = true; el('typebox').hidden = false; }
+      if (out.lang && out.lang !== voiceLang) { voiceLang = out.lang; renderVoices(); }
       setMic('speaking', 'Speaking…');
       await Voice.speak(out.say, out.lang);
       s.promptEndedAt = Date.now();
